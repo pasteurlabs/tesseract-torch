@@ -6,7 +6,7 @@ annotated-types==0.8.0
     # via pydantic
 certifi==2026.11.20
     # via requests
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
     # via requests
 colorama==0.4.6 ; sys_platform == 'win32'
     # via typer
@@ -16,7 +16,7 @@ cuda-pathfinder==1.9.1 ; python_full_version < '3.15' and sys_platform == 'linux
     # via cuda-bindings
 cuda-toolkit==13.2.2 ; sys_platform == 'linux'
     # via torch
-filelock==4.3.0
+filelock==4.3.2
     # via torch
 fsspec==2026.9.0
     # via torch
@@ -81,7 +81,7 @@ nvidia-nvtx==13.2.86 ; (platform_machine == 'aarch64' and sys_platform == 'linux
     # via cuda-toolkit
 orjson==3.13.0
     # via tesseract-core
-packaging==26.3
+packaging==26.4
     # via tesseract-core
 pip==26.3
     # via tesseract-core
