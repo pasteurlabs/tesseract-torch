@@ -12,13 +12,14 @@ forward-mode JVP to ``tesseract.jacobian_vector_product()``.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 import torch
 from tesseract_core import Tesseract
+from tesseract_core.sdk import schema_tree
 
 # A leaf's path, one entry per schema level. Kept as segments rather than a
 # dotted string because a dict key is free to contain a dot. An int segment is
@@ -243,25 +244,57 @@ def _tensor_to_numpy_or_cuda(
     return t.cpu().numpy()
 
 
-def _get_differentiable_arrays(
-    openapi_schema: dict,
-    component: str,
-) -> set[str]:
-    """Extract differentiable array dotted-paths from the OpenAPI schema."""
-    schema = openapi_schema["components"]["schemas"].get(component, {})
-    return set(schema.get("differentiable_arrays", {}))
+@dataclass(frozen=True)
+class _SchemaLeaf:
+    """A leaf's place in the schema: its wire name and its parsed schema.
+
+    The wire name is the path the Tesseract's endpoints take, which writes a
+    dict key in braces (``params.{p}``) and a list position in brackets
+    (``xs.[0]``). The concrete path, a tuple of segments, rebuilds the pytree.
+    """
+
+    wire: str
+    node: schema_tree.SchemaNode | None
 
 
-def _declared_dtype(
-    openapi_schema: dict, component: str, concrete_parts: KeyType
-) -> torch.dtype | None:
-    """The torch dtype the schema declares for a differentiable leaf, or ``None``."""
-    schema = openapi_schema["components"]["schemas"].get(component, {})
-    for template, spec in schema.get("differentiable_arrays", {}).items():
-        if _wire_name(concrete_parts, {template}) is not None:
-            dtype = getattr(torch, str(spec.get("dtype")), None)
-            return dtype if isinstance(dtype, torch.dtype) else None
-    return None
+def _parse_component(openapi_schema: dict, name: str) -> schema_tree.SchemaNode | None:
+    """Parse a schema in the OpenAPI ``components``, or ``None`` if it is missing."""
+    try:
+        return schema_tree.parse(openapi_schema, f"#/components/schemas/{name}")
+    except ValueError:
+        return None
+
+
+def _differentiable_leaves(
+    schema: schema_tree.SchemaNode | None, tree: Any
+) -> dict[KeyType, _SchemaLeaf]:
+    """Each leaf of *tree* the schema declares a differentiable array, by path.
+
+    ``schema_tree`` walks *tree* alongside its schema, so a leaf in a dict,
+    list, tuple, nested model or union member is found at its concrete path,
+    with its wire name.
+    """
+    marked = schema_tree.map_with_path(
+        lambda wire, node, _leaf: _SchemaLeaf(wire, node), schema, tree
+    )
+    return {
+        path: leaf
+        for path, leaf in _flatten_pytree(marked)
+        if isinstance(leaf, _SchemaLeaf)
+        and isinstance(leaf.node, schema_tree.ArraySchema)
+        and leaf.node.differentiable
+    }
+
+
+def _prefixes(paths: Iterable[KeyType]) -> set[KeyType]:
+    """Every strict prefix of the given paths: the containers that lead to them."""
+    return {path[:i] for path in paths for i in range(len(path))}
+
+
+def _torch_dtype(leaf: _SchemaLeaf) -> torch.dtype | None:
+    """The torch dtype a differentiable leaf's schema declares, or ``None``."""
+    dtype = getattr(torch, str(leaf.node.dtype), None)
+    return dtype if isinstance(dtype, torch.dtype) else None
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +306,7 @@ def _flatten_pytree(
     tree: Any,
     prefix: KeyType = (),
     *,
-    recurse_into: set[str] | None = None,
+    recurse_into: set[KeyType] | None = None,
 ) -> list[tuple[KeyType, Any]]:
     """Flatten a nested container into ``(path_parts, leaf_value)`` pairs.
 
@@ -281,7 +314,8 @@ def _flatten_pytree(
     dict key is free to contain a dot, and joining loses where the key ends.
     A list entry contributes its position as an int.
 
-    Only recurses into sub-containers a path in *recurse_into* reaches past.
+    Only recurses into the sub-containers whose paths are in *recurse_into*,
+    the ones leading to a differentiable leaf (see :func:`_prefixes`).
     Everything else is a leaf, which is how a container the schema does not
     mark differentiable stays whole. ``None`` recurses everywhere.
     """
@@ -336,104 +370,34 @@ def _children(value: Any) -> list[tuple[str | int, Any]] | None:
     return None
 
 
-def _segment_matches(template: str, segment: str | int) -> bool:
-    """True when a template segment covers a concrete one.
-
-    ``{}`` stands for any dict key and ``[]`` for any list position, so which
-    wildcard applies depends on what the segment is.
-    """
-    if isinstance(segment, int):
-        return template == _LIST_WILDCARD
-    return template in (_DICT_WILDCARD, segment)
-
-
 def _should_recurse(
     path: KeyType,
     value: Any,
-    known_paths: set[str] | None,
+    recurse_into: set[KeyType] | None,
 ) -> bool:
-    """True when some declared path reaches past *path* into this container.
+    """True when *value*, at *path*, is a container leading to a differentiable leaf.
 
-    A container is only worth opening if a leaf is declared below it, and the
-    path so far has to match that declaration segment by segment. An empty one
-    holds nothing to reach, so it stays a leaf.
+    An empty one holds nothing to reach, so it stays a leaf.
     """
     if not _children(value):
         return False
-    if known_paths is None:
-        return True
-    for known in known_paths:
-        declared = known.split(".")
-        if len(declared) <= len(path):
-            continue
-        if all(_segment_matches(t, s) for t, s in zip(declared, path, strict=False)):
-            return True
-    return False
+    return recurse_into is None or path in recurse_into
 
 
-# ---------------------------------------------------------------------------
-# Wildcard paths
-# ---------------------------------------------------------------------------
-#
-# tesseract-core encodes a container-valued differentiable field as a template
-# rather than a concrete path: ``dict[str, Differentiable[...]]`` is declared as
-# ``params.{}``. The wire name the runtime accepts puts the concrete key in the
-# braces, ``params.{p}``, with any ``{``, ``}`` or ``\`` in the key escaped by a
-# backslash. Neither ``params.p`` nor ``params.{}`` is accepted.
-#
-# So a concrete leaf path and the name used to talk to the Tesseract are not
-# the same string, and both are needed: the concrete path rebuilds the input
-# pytree, the wire name addresses the endpoint.
-
-_DICT_WILDCARD = "{}"
-_LIST_WILDCARD = "[]"
-
-
-def _escape_dict_key(key: str) -> str:
-    """Escape the characters that would otherwise end a ``{...}`` wire segment."""
-    return "".join("\\" + c if c in "{}\\" else c for c in key)
-
-
-def _wire_name(concrete_parts: KeyType, templates: set[str]) -> str | None:
-    """Map a concrete leaf path to the name the Tesseract expects.
-
-    Returns ``None`` when no declared path covers it, which is how the caller
-    tells a differentiable leaf from a static one.
-    """
-    for template in templates:
-        template_parts = template.split(".")
-        if len(template_parts) != len(concrete_parts):
-            continue
-        resolved: list[str] = []
-        for tpl, concrete in zip(template_parts, concrete_parts, strict=True):
-            if tpl == _DICT_WILDCARD and isinstance(concrete, str):
-                resolved.append("{" + _escape_dict_key(concrete) + "}")
-            elif tpl == _LIST_WILDCARD and isinstance(concrete, int):
-                resolved.append(f"[{concrete}]")
-            elif tpl != concrete:
-                break
-            else:
-                resolved.append(str(concrete))
-        else:
-            return ".".join(resolved)
-    return None
-
-
-def _resolve_output_names(
-    flat_result: dict[KeyType, Any], templates: list[str]
+def _output_wires(
+    flat_result: dict[KeyType, Any], out_leaves: dict[KeyType, _SchemaLeaf]
 ) -> list[tuple[KeyType, str]]:
-    """Pair each concrete output leaf with its wire name, in a stable order.
+    """Pair each differentiable output leaf with its wire name, in a stable order.
 
-    Concrete keys of a dict-valued output are not knowable until ``apply``
-    returns, so the differentiable output list is resolved here rather than
-    derived from the schema up front.
+    The concrete keys of a dict-valued output are not knowable until ``apply``
+    returns, so the differentiable outputs are found in the result rather than
+    up front.
     """
-    resolved: list[tuple[KeyType, str]] = []
-    for concrete in sorted(flat_result):
-        wire = _wire_name(concrete, set(templates))
-        if wire is not None and flat_result[concrete] is not None:
-            resolved.append((concrete, wire))
-    return resolved
+    return [
+        (path, out_leaves[path].wire)
+        for path in sorted(flat_result)
+        if path in out_leaves and flat_result[path] is not None
+    ]
 
 
 class _Node(dict):
@@ -490,8 +454,8 @@ class _DispatchParams:
         diff_input_wires: Wire name of each differentiable tensor argument.
         tensor_dtypes: Dtype the schema declares for each tensor argument, or
             ``None``. Tensors are cast to it before a device transport.
-        diff_output_templates: Declared paths of the differentiable outputs.
-        all_paths: Every declared differentiable path, to guide flattening.
+        output_schema: The parsed output schema, to find the differentiable
+            outputs in the result.
         static_inputs: The input leaves that are not tensors.
         gpu_transport: Resolved transport, ``"none"`` or a device transport.
         vmap_method: Batching strategy under ``torch.vmap``, or ``None``.
@@ -501,8 +465,7 @@ class _DispatchParams:
     tensor_paths: list[KeyType]
     diff_input_wires: list[str]
     tensor_dtypes: list[torch.dtype | None]
-    diff_output_templates: list[str]
-    all_paths: set[str]
+    output_schema: schema_tree.SchemaNode | None
     static_inputs: dict[KeyType, Any]
     gpu_transport: str
     vmap_method: str | None
@@ -541,9 +504,9 @@ class _TesseractFunction(torch.autograd.Function):
         in *slot* so the caller can reconstruct non-differentiable outputs
         without a second ``apply()`` call.
 
-        Output names are resolved here rather than passed in: a dict-valued
-        differentiable output is declared as a template, and its concrete keys
-        only exist once ``apply`` has returned.
+        Output names are resolved here rather than passed in: the concrete
+        keys of a dict-valued differentiable output only exist once ``apply``
+        has returned.
         """
         tesseract = params.tesseract
         on_device = params.gpu_transport != "none"
@@ -558,11 +521,9 @@ class _TesseractFunction(torch.autograd.Function):
         result = _with_gpu_transport(tesseract, params.gpu_transport).apply(
             _unflatten_pytree(flat_inputs)
         )
-        flat_result = dict(_flatten_pytree(result, recurse_into=params.all_paths))
-
-        resolved_outputs = _resolve_output_names(
-            flat_result, params.diff_output_templates
-        )
+        out_leaves = _differentiable_leaves(params.output_schema, result)
+        flat_result = dict(_flatten_pytree(result, recurse_into=_prefixes(out_leaves)))
+        resolved_outputs = _output_wires(flat_result, out_leaves)
 
         # Stash full result + resolved output names for the caller
         slot.flat_result = flat_result
@@ -1072,23 +1033,20 @@ def apply_tesseract(
     _validate_vmap_method(vmap_method)
 
     openapi = tesseract.openapi_schema
-    diff_in_paths = _get_differentiable_arrays(openapi, "ApplyInputSchema")
-    diff_out_paths = _get_differentiable_arrays(openapi, "ApplyOutputSchema")
-    diff_out_templates = sorted(diff_out_paths)
+    in_leaves = _differentiable_leaves(
+        _parse_component(openapi, "Apply_InputSchema"), inputs
+    )
 
-    # All known dotted paths guide pytree flattening so we recurse into
-    # sub-models but not into opaque dict fields.
-    all_paths = diff_in_paths | diff_out_paths
-
+    # Flattening recurses into the containers that lead to a differentiable
+    # input, and leaves other containers whole.
     flat_inputs = [
         item
-        for path, value in _flatten_pytree(inputs, recurse_into=all_paths)
+        for path, value in _flatten_pytree(inputs, recurse_into=_prefixes(in_leaves))
         for item in _open_array_containers(path, value)
     ]
 
-    # Partition into differentiable tensors vs static values. A declared path
-    # may be a template, so match rather than compare: ``params.{}`` covers the
-    # concrete leaf ``params.p`` and is addressed on the wire as ``params.{p}``.
+    # Partition into differentiable tensors vs static values. The wire name of
+    # a leaf in a dict field puts its key in braces: ``params.{p}``.
     diff_paths: list[KeyType] = []
     diff_wires: list[str] = []
     diff_dtypes: list[torch.dtype | None] = []
@@ -1098,13 +1056,11 @@ def apply_tesseract(
     static: dict[KeyType, Any] = {}
 
     for path, value in flat_inputs:
-        wire = (
-            _wire_name(path, diff_in_paths) if isinstance(value, torch.Tensor) else None
-        )
-        if wire is not None:
+        leaf = in_leaves.get(path) if isinstance(value, torch.Tensor) else None
+        if leaf is not None:
             diff_paths.append(path)
-            diff_wires.append(wire)
-            diff_dtypes.append(_declared_dtype(openapi, "ApplyInputSchema", path))
+            diff_wires.append(leaf.wire)
+            diff_dtypes.append(_torch_dtype(leaf))
             diff_tensors.append(value)
         elif isinstance(value, torch.Tensor):
             nondiff_paths.append(path)
@@ -1120,8 +1076,7 @@ def apply_tesseract(
         # The schema declares no dtype for a non-differentiable leaf in a
         # form that can be read here.
         tensor_dtypes=diff_dtypes + [None] * len(nondiff_tensors),
-        diff_output_templates=diff_out_templates,
-        all_paths=all_paths,
+        output_schema=_parse_component(openapi, "Apply_OutputSchema"),
         static_inputs=static,
         gpu_transport=_resolve_gpu_transport(
             tesseract, has_cuda_tensors=has_cuda_tensors
