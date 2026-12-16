@@ -244,6 +244,8 @@ def _tensor_to_numpy_or_cuda(
     return t.cpu().numpy()
 
 
+# A dataclass, not a tuple: _flatten_pytree descends into tuples, which would
+# split the marker apart instead of keeping it as one leaf.
 @dataclass(frozen=True)
 class _SchemaLeaf:
     """A leaf's place in the schema: its wire name and its parsed schema.
