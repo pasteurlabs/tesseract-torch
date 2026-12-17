@@ -617,12 +617,13 @@ class TestFlattenEdgePaths:
         Recursing into it would yield nothing, so the key would drop out of
         the flattened inputs entirely and never reach the Tesseract.
         """
-        from tesseract_torch.function import _flatten_pytree
+        from tesseract_torch.function import _flatten_pytree, _prefixes
 
         tree = {"a": 1, "empty": {}, "nested": {"b": 2}}
         expected = {("a",): 1, ("empty",): {}, ("nested", "b"): 2}
         assert dict(_flatten_pytree(tree)) == expected
-        assert dict(_flatten_pytree(tree, recurse_into={"nested.b"})) == expected
+        recurse_into = _prefixes([("nested", "b")])
+        assert dict(_flatten_pytree(tree, recurse_into=recurse_into)) == expected
 
 
 class TestPartialForwardTangents:
@@ -657,40 +658,60 @@ class TestPathHelpers:
         from tesseract_torch.function import _flatten_pytree, _unflatten_pytree
 
         flat = _flatten_pytree(
-            {"params": {"layer.0.weight": 1}}, recurse_into={"params.{}"}
+            {"params": {"layer.0.weight": 1}}, recurse_into={(), ("params",)}
         )
         assert flat == [(("params", "layer.0.weight"), 1)]
         # The key survives the round trip rather than becoming nested dicts.
         assert _unflatten_pytree(dict(flat)) == {"params": {"layer.0.weight": 1}}
 
-    def test_wire_name_puts_the_whole_key_in_the_braces(self):
-        from tesseract_torch.function import _wire_name
+    @staticmethod
+    def _wires(tree):
+        """Wire name of each differentiable leaf, for a dict-of-arrays field."""
+        from tesseract_core.sdk import schema_tree
 
-        assert _wire_name(("params", "layer.0.weight"), {"params.{}"}) == (
-            "params.{layer.0.weight}"
+        from tesseract_torch.function import _differentiable_leaves
+
+        array = {"array_flags": ["DIFFERENTIABLE"]}
+        schema = schema_tree.parse(
+            {
+                "type": "object",
+                "properties": {
+                    "x": array,
+                    "params": {"type": "object", "additionalProperties": array},
+                },
+            }
         )
-        assert _wire_name(("x",), {"x"}) == "x"
-        assert _wire_name(("nope",), {"params.{}"}) is None
+        return {
+            p: leaf.wire for p, leaf in _differentiable_leaves(schema, tree).items()
+        }
+
+    def test_wire_name_puts_the_whole_key_in_the_braces(self):
+        tree = {"x": torch.ones(1), "params": {"layer.0.weight": torch.ones(1)}}
+        assert self._wires(tree) == {
+            ("x",): "x",
+            ("params", "layer.0.weight"): "params.{layer.0.weight}",
+        }
 
     def test_wire_name_escapes_braces_and_backslashes_in_the_key(self):
-        from tesseract_torch.function import _wire_name
-
-        assert _wire_name(("params", "a{b}"), {"params.{}"}) == r"params.{a\{b\}}"
-        assert _wire_name(("params", "a\\b"), {"params.{}"}) == r"params.{a\\b}"
-        # A key spelled like the wildcard is still a concrete key.
-        assert _wire_name(("params", "{}"), {"params.{}"}) == r"params.{\{\}}"
+        tree = {"params": {k: torch.ones(1) for k in ("a{b}", "a\\b", "{}")}}
+        assert self._wires(tree) == {
+            ("params", "a{b}"): r"params.{a\{b\}}",
+            ("params", "a\\b"): r"params.{a\\b}",
+            # A key spelled like the wildcard is still a concrete key.
+            ("params", "{}"): r"params.{\{\}}",
+        }
 
     @pytest.mark.parametrize(
         "path,value,known,expected",
         [
             # An empty dict carries no leaves, so there is nothing to recurse into.
-            (("a",), {}, {"a.b"}, False),
+            (("a",), {}, {(), ("a",)}, False),
             # No declared paths means recurse everywhere.
             (("a",), {"b": 1}, None, True),
-            (("a",), {"b": 1}, {"a.b"}, True),
-            (("a",), {"b": 1}, {"c.d"}, False),
-            # A path equal to a known leaf is not a *strict* prefix of it.
-            (("a", "b"), {"x": 1}, {"a.b"}, False),
+            (("a",), {"b": 1}, {(), ("a",)}, True),
+            (("a",), {"b": 1}, {(), ("c",)}, False),
+            # The path of a differentiable leaf itself is not one to recurse into.
+            (("a", "b"), {"x": 1}, {(), ("a",)}, False),
         ],
     )
     def test_should_recurse(self, path, value, known, expected):

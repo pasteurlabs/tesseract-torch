@@ -129,12 +129,12 @@ def test_a_numeric_dict_key_is_not_a_list_position():
     from tesseract_torch.function import _flatten_pytree, _unflatten_pytree
 
     as_dict = {"params": {"0": torch.ones(2), "1": torch.zeros(2)}}
-    flat = dict(_flatten_pytree(as_dict, recurse_into={"params.{}"}))
+    flat = dict(_flatten_pytree(as_dict, recurse_into={("params",)}))
     assert set(flat) == {("params", "0"), ("params", "1")}
     assert isinstance(_unflatten_pytree(flat)["params"], dict)
 
     as_list = {"xs": [torch.ones(2), torch.zeros(2)]}
-    flat = dict(_flatten_pytree(as_list, recurse_into={"xs.[]"}))
+    flat = dict(_flatten_pytree(as_list, recurse_into={("xs",)}))
     assert set(flat) == {("xs", 0), ("xs", 1)}
     assert isinstance(_unflatten_pytree(flat)["xs"], list)
 
@@ -160,7 +160,8 @@ def test_an_int_keyed_leaf_is_not_relisted():
 
 def test_an_optional_output_left_none_is_not_differentiated():
     """An optional differentiable output that apply returns as None has no tangent."""
-    from tesseract_torch.function import _resolve_output_names
+    from tesseract_torch.function import _output_wires, _SchemaLeaf
 
     flat = {("y",): torch.ones(3), ("aux",): None}
-    assert _resolve_output_names(flat, ["y", "aux"]) == [(("y",), "y")]
+    leaves = {("y",): _SchemaLeaf("y", None), ("aux",): _SchemaLeaf("aux", None)}
+    assert _output_wires(flat, leaves) == [(("y",), "y")]
